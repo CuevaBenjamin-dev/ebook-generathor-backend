@@ -1,0 +1,7 @@
+INFO:     127.0.0.1:59023 - "GET /api/v1/health HTTP/1.1" 200 OK
+INFO:     127.0.0.1:59022 - "GET /api/v1/settings/status HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63718 - "POST /api/v1/ebooks HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63718 - "GET /api/v1/ebooks/0b414d48-2016-4fc0-b85c-acb07c22a87d HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63718 - "GET /api/v1/ebooks HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63718 - "DELETE /api/v1/ebooks/0b414d48-2016-4fc0-b85c-acb07c22a87d HTTP/1.1" 200 OK
+INFO:     127.0.0.1:63720 - "POST /api/v1/modules/propose HTTP/1.1" 400 Bad Request
