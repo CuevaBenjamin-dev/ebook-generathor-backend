@@ -10,7 +10,9 @@ from sqlmodel import Field, SQLModel
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    # SQLModel 0.0.47+ validates timezone-aware DateTime parameters before
+    # sending them to PostgreSQL. Keep UTC information instead of stripping it.
+    return datetime.now(timezone.utc)
 
 
 class EbookStatus(str, Enum):
