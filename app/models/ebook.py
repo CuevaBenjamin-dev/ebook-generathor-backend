@@ -5,6 +5,7 @@ from enum import Enum
 from typing import Optional
 from uuid import uuid4
 
+from sqlalchemy import Column, Text
 from sqlmodel import Field, SQLModel
 
 
@@ -24,6 +25,18 @@ class ModuleMode(str, Enum):
     manual = "manual"
 
 
+class EbookType(str, Enum):
+    standard = "standard"
+    teacher_training = "teacher_training"
+    law = "law"
+    public_management = "public_management"
+    office = "office"
+    health = "health"
+    technology = "technology"
+    civil_engineering = "civil_engineering"
+    agronomy = "agronomy"
+
+
 class Ebook(SQLModel, table=True):
     __tablename__ = "ebooks"
 
@@ -32,10 +45,11 @@ class Ebook(SQLModel, table=True):
     title: Optional[str] = None
     status: EbookStatus = Field(default=EbookStatus.draft, index=True)
     module_mode: ModuleMode
+    ebook_type: str = Field(default=EbookType.standard.value, index=True, max_length=32)
     total_content_pages: int
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
     generation_error: Optional[str] = None
+    research_json: Optional[str] = Field(default=None, sa_column=Column(Text, nullable=True))
     pdf_path: Optional[str] = None
     epub_path: Optional[str] = None
-

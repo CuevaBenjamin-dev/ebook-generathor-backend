@@ -5,7 +5,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from app.models.ebook import EbookStatus, ModuleMode
+from app.models.ebook import EbookStatus, EbookType, ModuleMode
 from app.schemas.module import EbookModuleInput
 
 
@@ -53,6 +53,7 @@ def validate_module_collection(total_pages: int, modules: list[EbookModuleInput]
 class EbookCreateRequest(BaseModel):
     topic: str = Field(min_length=5, max_length=160)
     module_mode: ModuleMode
+    ebook_type: EbookType = EbookType.standard
     total_content_pages: int = Field(ge=5, le=300)
     modules: list[EbookModuleInput] = Field(min_length=1, max_length=20)
 
@@ -87,6 +88,7 @@ class EbookListItem(BaseModel):
     topic: str
     title: Optional[str]
     status: EbookStatus
+    ebook_type: EbookType
     total_content_pages: int
     active_modules: int
     created_at: datetime
@@ -119,4 +121,3 @@ class EbookDetailResponse(BaseModel):
     modules: list[EbookDetailModule]
     pages: list[EbookDetailPage]
     exports: dict[str, Optional[str]]
-

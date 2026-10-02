@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: ebook-generathor-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --workers 1
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.3
+      - key: APP_ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: WEB_RESEARCH_ENABLED
+        value: true
+      - key: EXPORTS_DIR
+        value: /tmp/ebook-generator/exports
+      - key: TMP_DIR
+        value: /tmp/ebook-generator/tmp
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: OPENAI_MODEL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: FRONTEND_ORIGINS
+        sync: false

@@ -9,6 +9,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from app.config import settings
 from app.schemas.module import ProposeModulesResponse, ProposedModule
 from app.services.page_allocator import allocate_pages
+from app.services.research_service import ResearchContext, research_context_from_raw
 from app.utils.errors import OpenAIConfigurationError, UserFacingError
 
 
@@ -88,6 +89,24 @@ def _client() -> OpenAI:
     return OpenAI(api_key=settings.openai_api_key)
 
 
+def _extract_json_from_text(text: str) -> dict[str, Any] | str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.strip("`")
+        cleaned = cleaned.removeprefix("json").strip()
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                return json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError:
+                pass
+    return text
+
+
 def _chat_json(prompt: str, schema: dict[str, Any], schema_name: str) -> dict[str, Any]:
     try:
         response = _client().chat.completions.create(
@@ -160,8 +179,10 @@ Reglas obligatorias:
 - Devuelve exactamente {module_count} módulos.
 - La suma de target_pages debe ser exactamente {total_content_pages}.
 - Cada módulo debe tener mínimo 1 página.
-- Los títulos deben ser claros y no repetidos.
+- Los títulos deben ser claros, progresivos y no repetidos.
 - Ordena los módulos de lo introductorio a lo avanzado.
+- Cada objetivo debe indicar qué habilidad concreta desarrollará el lector.
+- Incluye subtopics accionables, ejemplos, ejercicios o casos prácticos.
 - No incluyas portada, índice ni cierre en target_pages.
 - Responde solo en el JSON solicitado.
 """
@@ -201,12 +222,14 @@ def generate_module_pages(
     module_title: str,
     module_objective: str | None,
     target_pages: int,
+    research_context: ResearchContext | None = None,
     audience: str = "principiantes",
     tone: str = "educativo y claro",
 ) -> GeneratedModulePages:
+    research_text = research_context.to_prompt_context() if research_context else "Sin investigación web disponible."
     prompt = f"""
-Eres un escritor profesional de ebooks educativos.
-Debes escribir contenido original, claro y útil.
+Eres un diseñador instruccional y escritor profesional de ebooks educativos.
+Debes escribir contenido original, didáctico, claro, útil y orientado a aprendizaje real.
 
 Tema general del ebook: {topic}
 Título del módulo: {module_title}
@@ -215,15 +238,24 @@ Páginas exactas a generar para este módulo: {target_pages}
 Audiencia: {audience}
 Tono: {tone}
 
+Contexto investigado con fuentes:
+{research_text}
+
 Reglas obligatorias:
 - Genera exactamente {target_pages} páginas.
 - Cada página debe tener title y body_markdown.
 - El contenido debe estar en español.
-- Usa lenguaje claro y estructurado.
+- Cada página debe sentirse como una página educativa completa, no como un resumen breve.
+- Extensión objetivo por página: 380 a 560 palabras para que quepa en una página PDF real sin quedar vacía.
+- Usa lenguaje claro, ejemplos concretos, analogías breves, pasos aplicables y estructura escaneable.
+- Incluye al menos una interacción educativa por página: actividad, mini caso, pregunta de reflexión, checklist, ejercicio guiado o autoevaluación.
+- Cuando uses datos actuales o afirmaciones dependientes del contexto reciente, apóyate en el contexto investigado y usa marcadores [F1], [F2], etc. si corresponde.
+- Si una afirmación no está respaldada por fuentes, explícala como principio general y no como dato específico.
 - No repitas texto entre páginas.
 - No inventes citas, fuentes ni estadísticas específicas si no están verificadas.
 - No incluyas portada, índice ni cierre.
 - No incluyas números de página dentro del texto.
+- No termines una página con una sola frase decorativa; cada página debe aportar valor práctico.
 - Responde solo en el JSON solicitado.
 """
     last_error: Exception | None = None
@@ -244,3 +276,61 @@ Reglas obligatorias:
             prompt += "\nCorrige la respuesta anterior: debe devolver exactamente la cantidad de páginas solicitada."
 
     raise UserFacingError("No se pudo generar el contenido del módulo. Intenta nuevamente.", status_code=502) from last_error
+
+
+def research_topic(
+    *,
+    topic: str,
+    module_titles: list[str],
+    audience: str = "principiantes",
+    tone: str = "educativo y claro",
+) -> ResearchContext:
+    if not settings.web_research_enabled:
+        return ResearchContext(topic=topic, summary="Investigación web desactivada por configuración.")
+    if not settings.openai_configured or not settings.research_model_configured:
+        raise OpenAIConfigurationError()
+
+    model = settings.openai_research_model or settings.openai_model
+    prompt = f"""
+Investiga en la web información actual y confiable para crear un ebook educativo en español.
+
+Tema: {topic}
+Módulos: {", ".join(module_titles)}
+Audiencia: {audience}
+Tono: {tone}
+
+Prioriza fuentes primarias, educativas, institucionales, documentación oficial, organismos reconocidos o publicaciones especializadas.
+Evita blogs de baja calidad, contenido promocional y fuentes sin autoría clara.
+
+Devuelve solo JSON válido con esta forma:
+{{
+  "summary": "síntesis de 120 a 180 palabras",
+  "key_points": ["8 a 12 puntos prácticos, actuales y verificables"],
+  "sources": [
+    {{"title": "Nombre de la fuente", "url": "https://...", "note": "qué aporta esta fuente"}}
+  ]
+}}
+
+Reglas:
+- Incluye entre 4 y 8 fuentes si hay fuentes relevantes.
+- No inventes URLs.
+- No incluyas markdown fuera del JSON.
+"""
+    try:
+        response = _client().responses.create(
+            model=model,
+            tools=[{"type": "web_search", "search_context_size": "medium"}],
+            tool_choice="required",
+            input=prompt,
+        )
+    except OpenAIConfigurationError:
+        raise
+    except OpenAIError as exc:
+        raise UserFacingError(
+            "No se pudo realizar la investigación web. Verifica que el modelo soporte web_search en Responses API.",
+            status_code=502,
+        ) from exc
+
+    raw_text = getattr(response, "output_text", "") or ""
+    payload = _extract_json_from_text(raw_text)
+    return research_context_from_raw(topic, payload)

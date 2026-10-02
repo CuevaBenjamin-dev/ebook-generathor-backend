@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import shutil
+import unicodedata
 from pathlib import Path
+import re
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from fastapi.responses import FileResponse
+from pypdf import PdfReader
 from sqlalchemy import delete, func
 from sqlmodel import Session, select
 
 from app.config import settings
 from app.database import engine
-from app.models.ebook import Ebook, EbookStatus, utc_now
+from app.models.ebook import Ebook, EbookStatus, EbookType, utc_now
 from app.models.ebook_module import EbookModule
 from app.models.ebook_page import EbookPage
 from app.models.generation_job import GenerationJob, GenerationJobStatus
@@ -30,6 +33,11 @@ from app.services.export_epub import generate_epub
 from app.services.export_pdf import generate_pdf
 from app.services.generation_service import run_generation_job
 from app.services.page_allocator import allocate_pages
+from app.services.teacher_training_cover import (
+    collection_artifact_is_current,
+    ensure_collection_cover_svg,
+    has_collection_cover,
+)
 from app.utils.filesystem import export_dir_for_ebook
 
 
@@ -44,6 +52,7 @@ def create_ebook(payload: EbookCreateRequest) -> EbookCreateResponse:
             title=payload.topic,
             status=EbookStatus.draft,
             module_mode=payload.module_mode,
+            ebook_type=payload.ebook_type.value,
             total_content_pages=payload.total_content_pages,
         )
         session.add(ebook)
@@ -55,9 +64,12 @@ def create_ebook(payload: EbookCreateRequest) -> EbookCreateResponse:
 
 
 @router.get("/ebooks", response_model=EbookListResponse)
-def list_ebooks() -> EbookListResponse:
+def list_ebooks(ebook_type: EbookType | None = None) -> EbookListResponse:
     with Session(engine) as session:
-        ebooks = session.exec(select(Ebook).order_by(Ebook.created_at.desc())).all()
+        statement = select(Ebook)
+        if ebook_type is not None:
+            statement = statement.where(Ebook.ebook_type == ebook_type.value)
+        ebooks = session.exec(statement.order_by(Ebook.created_at.desc())).all()
         items: list[EbookListItem] = []
         for ebook in ebooks:
             active_modules = session.exec(
@@ -72,6 +84,7 @@ def list_ebooks() -> EbookListResponse:
                     topic=ebook.user_topic,
                     title=ebook.title,
                     status=ebook.status,
+                    ebook_type=EbookType(ebook.ebook_type),
                     total_content_pages=ebook.total_content_pages,
                     active_modules=int(active_modules),
                     created_at=ebook.created_at,
@@ -154,6 +167,12 @@ def get_preview(ebook_id: str) -> dict:
                 "topic": ebook.user_topic,
                 "total_content_pages": ebook.total_content_pages,
                 "status": ebook.status,
+                "ebook_type": ebook.ebook_type,
+                "cover_url": (
+                    f"/api/v1/ebooks/{ebook.id}/cover"
+                    if has_collection_cover(ebook.ebook_type)
+                    else None
+                ),
             },
             "modules": [
                 {
@@ -177,13 +196,29 @@ def get_preview(ebook_id: str) -> dict:
 @router.get("/ebooks/{ebook_id}/export/pdf")
 def download_pdf(ebook_id: str) -> FileResponse:
     path = _ensure_export(ebook_id, "pdf")
-    return FileResponse(path, media_type="application/pdf", filename="ebook.pdf")
+    with Session(engine) as session:
+        ebook = _get_ebook_or_404(session, ebook_id)
+        filename = _export_filename(ebook, "pdf")
+    return FileResponse(path, media_type="application/pdf", filename=filename)
 
 
 @router.get("/ebooks/{ebook_id}/export/epub")
 def download_epub(ebook_id: str) -> FileResponse:
     path = _ensure_export(ebook_id, "epub")
-    return FileResponse(path, media_type="application/epub+zip", filename="ebook.epub")
+    with Session(engine) as session:
+        ebook = _get_ebook_or_404(session, ebook_id)
+        filename = _export_filename(ebook, "epub")
+    return FileResponse(path, media_type="application/epub+zip", filename=filename)
+
+
+@router.get("/ebooks/{ebook_id}/cover")
+def get_cover(ebook_id: str) -> FileResponse:
+    with Session(engine) as session:
+        ebook = _get_ebook_or_404(session, ebook_id)
+        if not has_collection_cover(ebook.ebook_type):
+            raise HTTPException(status_code=404, detail="Este ebook no utiliza una caratula de coleccion.")
+        path = ensure_collection_cover_svg(ebook.id, ebook.user_topic, ebook.ebook_type)
+    return FileResponse(path, media_type="image/svg+xml")
 
 
 @router.delete("/ebooks/{ebook_id}")
@@ -249,6 +284,7 @@ def _ebook_detail_response(session: Session, ebook: Ebook) -> EbookDetailRespons
             "title": ebook.title,
             "status": ebook.status,
             "module_mode": ebook.module_mode,
+            "ebook_type": ebook.ebook_type,
             "total_content_pages": ebook.total_content_pages,
             "created_at": ebook.created_at,
             "updated_at": ebook.updated_at,
@@ -290,13 +326,24 @@ def _ensure_export(ebook_id: str, kind: str) -> Path:
             raise HTTPException(status_code=400, detail="El ebook todavia no esta completado.")
 
         if kind == "pdf":
-            if not ebook.pdf_path:
+            path = settings.backend_path(ebook.pdf_path) if ebook.pdf_path else None
+            expected_pages = ebook.total_content_pages + 4
+            cover_outdated = (
+                has_collection_cover(ebook.ebook_type)
+                and not collection_artifact_is_current(ebook.id, "ebook.pdf", ebook.ebook_type)
+            )
+            if not path or not path.exists() or cover_outdated or _pdf_needs_regeneration(path, expected_pages):
                 ebook.pdf_path = generate_pdf(session, ebook_id)
                 session.add(ebook)
                 session.commit()
             path = settings.backend_path(ebook.pdf_path)
         else:
-            if not ebook.epub_path:
+            path = settings.backend_path(ebook.epub_path) if ebook.epub_path else None
+            cover_outdated = (
+                has_collection_cover(ebook.ebook_type)
+                and not collection_artifact_is_current(ebook.id, "ebook.epub", ebook.ebook_type)
+            )
+            if not path or not path.exists() or cover_outdated:
                 ebook.epub_path = generate_epub(session, ebook_id)
                 session.add(ebook)
                 session.commit()
@@ -305,3 +352,31 @@ def _ensure_export(ebook_id: str, kind: str) -> Path:
     if not path.exists():
         raise HTTPException(status_code=404, detail="Archivo de exportacion no encontrado.")
     return path
+
+
+def _pdf_needs_regeneration(path: Path, expected_pages: int) -> bool:
+    try:
+        return len(PdfReader(str(path)).pages) != expected_pages
+    except Exception:
+        return True
+
+
+def _export_filename(ebook: Ebook, extension: str) -> str:
+    if not has_collection_cover(ebook.ebook_type):
+        return f"ebook.{extension}"
+    normalized = unicodedata.normalize("NFKD", ebook.user_topic)
+    ascii_topic = normalized.encode("ascii", "ignore").decode("ascii")
+    safe_topic = re.sub(r"[^A-Za-z0-9]+", "_", ascii_topic).strip("_") or "Ebook"
+    collection_names = {
+        EbookType.teacher_training.value: "Capacitacion_Docente",
+        EbookType.law.value: "Derecho",
+        EbookType.public_management.value: "Gestion_Publica",
+        EbookType.office.value: "Ofimatica",
+        EbookType.health.value: "Sector_Salud",
+        EbookType.technology.value: "Tecnologia",
+        EbookType.civil_engineering.value: "Ingenieria_Civil",
+        EbookType.agronomy.value: "Agronomia_Cultivos",
+    }
+    collection = collection_names[ebook.ebook_type]
+    suffix = f"_{collection}_A4" if extension == "pdf" else f"_{collection}"
+    return f"{safe_topic}{suffix}.{extension}"

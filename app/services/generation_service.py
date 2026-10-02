@@ -11,19 +11,53 @@ from app.models.ebook_page import EbookPage
 from app.models.generation_job import GenerationJob, GenerationJobStatus
 from app.services.export_epub import generate_epub
 from app.services.export_pdf import generate_pdf
-from app.services.openai_client import generate_module_pages
+from app.services.openai_client import generate_module_pages, research_topic
 from app.services.page_allocator import allocate_pages
+from app.services.research_service import save_research_context
 from app.utils.errors import OPENAI_NOT_CONFIGURED_MESSAGE, UserFacingError
 
 
 GENERATION_STEPS = [
     "Analizando tema",
+    "Investigando fuentes actualizadas",
     "Organizando estructura",
     "Generando contenido por modulo",
     "Validando paginas",
     "Creando archivos exportables",
     "Finalizando",
 ]
+
+
+def recover_interrupted_generation_jobs(target_engine=engine) -> int:
+    """Convert jobs interrupted by a process restart into retryable failures."""
+    recovered = 0
+    with Session(target_engine, expire_on_commit=False) as session:
+        jobs = session.exec(
+            select(GenerationJob).where(
+                GenerationJob.status.in_(
+                    [GenerationJobStatus.pending, GenerationJobStatus.running]
+                )
+            )
+        ).all()
+        for job in jobs:
+            message = "La generación fue interrumpida por un reinicio del servicio. Puedes intentarlo nuevamente."
+            job.status = GenerationJobStatus.failed
+            job.current_step = "Generación interrumpida"
+            job.error_message = message
+            job.finished_at = utc_now()
+            job.updated_at = utc_now()
+            session.add(job)
+
+            ebook = session.get(Ebook, job.ebook_id)
+            if ebook is not None and ebook.status == EbookStatus.generating:
+                ebook.status = EbookStatus.failed
+                ebook.generation_error = message
+                ebook.updated_at = utc_now()
+                session.add(ebook)
+            recovered += 1
+        if recovered:
+            session.commit()
+    return recovered
 
 
 def run_generation_job(ebook_id: str, job_id: str) -> None:
@@ -49,7 +83,13 @@ def run_generation_job(ebook_id: str, job_id: str) -> None:
 
             _update_job(session, job, 10, GENERATION_STEPS[0])
             allocated_modules = allocate_pages(ebook.total_content_pages, list(active_modules))
-            _update_job(session, job, 18, GENERATION_STEPS[1])
+            _update_job(session, job, 14, GENERATION_STEPS[1])
+            research_context = research_topic(
+                topic=ebook.user_topic,
+                module_titles=[module.title for module in allocated_modules],
+            )
+            save_research_context(ebook.id, research_context, session=session)
+            _update_job(session, job, 20, GENERATION_STEPS[2])
 
             for module in allocated_modules:
                 module.updated_at = utc_now()
@@ -73,6 +113,7 @@ def run_generation_job(ebook_id: str, job_id: str) -> None:
                     module_title=module.title,
                     module_objective=module.objective,
                     target_pages=module.target_pages,
+                    research_context=research_context,
                 )
                 if len(generated.pages) != module.target_pages:
                     raise UserFacingError("No se pudo generar el contenido del modulo. Intenta nuevamente.", status_code=502)
@@ -91,7 +132,7 @@ def run_generation_job(ebook_id: str, job_id: str) -> None:
                     page_number += 1
                 session.commit()
 
-            _update_job(session, job, 80, GENERATION_STEPS[3])
+            _update_job(session, job, 80, GENERATION_STEPS[4])
             stored_pages = session.exec(
                 select(func.count()).select_from(EbookPage).where(EbookPage.ebook_id == ebook_id)
             ).one()
@@ -116,7 +157,7 @@ def run_generation_job(ebook_id: str, job_id: str) -> None:
 
             job.status = GenerationJobStatus.completed
             job.progress = 100
-            job.current_step = GENERATION_STEPS[5]
+            job.current_step = GENERATION_STEPS[6]
             job.error_message = None
             job.finished_at = utc_now()
             job.updated_at = utc_now()
@@ -168,4 +209,3 @@ def _mark_failed(session: Session, ebook: Ebook, job: GenerationJob, exc: Except
     job.updated_at = utc_now()
     session.add(job)
     session.commit()
-

@@ -13,6 +13,7 @@ from app.api.routes_modules import router as modules_router
 from app.api.routes_settings import router as settings_router
 from app.config import settings
 from app.database import create_db_and_tables
+from app.services.generation_service import recover_interrupted_generation_jobs
 from app.utils.errors import UserFacingError
 from app.utils.logging import configure_logging
 
@@ -23,6 +24,7 @@ configure_logging()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     create_db_and_tables()
+    recover_interrupted_generation_jobs()
     yield
 
 
@@ -30,8 +32,8 @@ app = FastAPI(title="Generador de eBooks IA API", version="0.1.0", lifespan=life
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[settings.frontend_origin],
-    allow_credentials=True,
+    allow_origins=settings.frontend_origins,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
